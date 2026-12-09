@@ -1,0 +1,75 @@
+#!/bin/bash
+# MLflow startup script for devcontainer
+# Ensures MLflow UI starts cleanly and validates connectivity
+# Works in both local dev containers and GitHub Codespaces
+
+set -e
+
+MLFLOW_PORT=8885
+MLFLOW_LOG="/tmp/mlflow.log"
+MLFLOW_PID_FILE="/tmp/mlflow.pid"
+BACKEND_URI="sqlite:///mlruns.db"
+
+# Detect if running in GitHub Codespaces
+if [ -n "$CODESPACES" ]; then
+    # In Codespaces, allow the domain
+    MLFLOW_HOST="0.0.0.0"
+    MLFLOW_ALLOWED_HOSTS="*.github.dev,localhost,127.0.0.1"
+else
+    # In local dev container, localhost-only is fine
+    MLFLOW_HOST="0.0.0.0"
+    MLFLOW_ALLOWED_HOSTS="localhost,127.0.0.1"
+fi
+
+# Clean up old process and stale files
+cleanup_old_process() {
+    if [ -f "$MLFLOW_PID_FILE" ]; then
+        OLD_PID=$(cat "$MLFLOW_PID_FILE")
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+            echo "Stopping old MLflow process (PID: $OLD_PID)"
+            kill -9 "$OLD_PID" || true
+            sleep 1
+        fi
+        rm -f "$MLFLOW_PID_FILE"
+    fi
+    rm -f "$MLFLOW_LOG"
+}
+
+# Start MLflow
+start_mlflow() {
+    echo "Starting MLflow on port $MLFLOW_PORT..."
+    nohup mlflow ui \
+        --host "$MLFLOW_HOST" \
+        --port $MLFLOW_PORT \
+        --backend-store-uri "$BACKEND_URI" \
+        --allowed-hosts "$MLFLOW_ALLOWED_HOSTS" \
+        >"$MLFLOW_LOG" 2>&1 &
+    NEW_PID=$!
+    echo "$NEW_PID" > "$MLFLOW_PID_FILE"
+    echo "MLflow process started (PID: $NEW_PID)"
+}
+
+# Wait for MLflow to be ready
+wait_for_mlflow() {
+    local max_attempts=30
+    local attempt=0
+    
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -s http://localhost:$MLFLOW_PORT > /dev/null 2>&1; then
+            echo "✓ MLflow is ready on port $MLFLOW_PORT"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        echo "Waiting for MLflow... ($attempt/$max_attempts)"
+        sleep 1
+    done
+    
+    echo "✗ MLflow failed to start. Logs:"
+    tail -30 "$MLFLOW_LOG"
+    return 1
+}
+
+# Main flow
+cleanup_old_process
+start_mlflow
+wait_for_mlflow
