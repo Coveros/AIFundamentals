@@ -23,15 +23,27 @@ fi
 
 # Clean up old process and stale files
 cleanup_old_process() {
+    # Kill any stale MLflow processes by name, regardless of PID file
+    # This handles cases where the PID file is missing after VM restart
+    if pgrep -f "mlflow ui" > /dev/null 2>&1; then
+        echo "Found stale MLflow processes, terminating..."
+        pgrep -f "mlflow ui" | while read PID; do
+            echo "Killing MLflow process (PID: $PID)"
+            kill -9 "$PID" || true
+        done
+        sleep 1
+    fi
+    
+    # Also try using the PID file if it exists
     if [ -f "$MLFLOW_PID_FILE" ]; then
         OLD_PID=$(cat "$MLFLOW_PID_FILE")
         if kill -0 "$OLD_PID" 2>/dev/null; then
             echo "Stopping old MLflow process (PID: $OLD_PID)"
             kill -9 "$OLD_PID" || true
-            sleep 1
         fi
         rm -f "$MLFLOW_PID_FILE"
     fi
+    
     rm -f "$MLFLOW_LOG"
 }
 
@@ -73,3 +85,4 @@ wait_for_mlflow() {
 cleanup_old_process
 start_mlflow
 wait_for_mlflow
+
