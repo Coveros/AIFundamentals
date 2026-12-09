@@ -16,8 +16,8 @@ if [ -n "$CODESPACES" ]; then
     MLFLOW_HOST="0.0.0.0"
     MLFLOW_ALLOWED_HOSTS="*.github.dev,localhost,127.0.0.1"
 else
-    # In local dev container, localhost-only is fine
-    MLFLOW_HOST="0.0.0.0"
+    # In local dev container, use localhost-only to avoid Host header validation issues
+    MLFLOW_HOST="127.0.0.1"
     MLFLOW_ALLOWED_HOSTS="localhost,127.0.0.1"
 fi
 
@@ -25,9 +25,9 @@ fi
 cleanup_old_process() {
     # Kill any stale MLflow processes by name, regardless of PID file
     # This handles cases where the PID file is missing after VM restart
-    if pgrep -f "mlflow ui" > /dev/null 2>&1; then
+    if pgrep -f "mlflow (ui|server)" > /dev/null 2>&1; then
         echo "Found stale MLflow processes, terminating..."
-        pgrep -f "mlflow ui" | while read PID; do
+        pgrep -f "mlflow (ui|server)" | while read PID; do
             echo "Killing MLflow process (PID: $PID)"
             kill -9 "$PID" || true
         done
@@ -50,7 +50,7 @@ cleanup_old_process() {
 # Start MLflow
 start_mlflow() {
     echo "Starting MLflow on port $MLFLOW_PORT..."
-    nohup mlflow ui \
+    nohup mlflow server \
         --host "$MLFLOW_HOST" \
         --port $MLFLOW_PORT \
         --backend-store-uri "$BACKEND_URI" \
