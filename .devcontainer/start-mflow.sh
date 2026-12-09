@@ -5,46 +5,130 @@
 
 set -e
 
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+WORKSPACE_DIR="$PWD"
+
 MLFLOW_PORT=8885
 MLFLOW_LOG="/tmp/mlflow.log"
 MLFLOW_PID_FILE="/tmp/mlflow.pid"
 BACKEND_URI="sqlite:///mlruns.db"
 
+exec 9>"${MLFLOW_PID_FILE}.lock"
+flock -x 9
+
 # Detect if running in GitHub Codespaces
 if [ -n "$CODESPACES" ]; then
     # In Codespaces, allow the domain
     MLFLOW_HOST="0.0.0.0"
-    MLFLOW_ALLOWED_HOSTS="*.github.dev,localhost,127.0.0.1"
+    MLFLOW_ALLOWED_HOSTS="*.github.dev,localhost:$MLFLOW_PORT,127.0.0.1:$MLFLOW_PORT"
 else
-    # In local dev container, use localhost-only to avoid Host header validation issues
+    # VS Code can forward the container's loopback interface.
     MLFLOW_HOST="127.0.0.1"
-    MLFLOW_ALLOWED_HOSTS="localhost,127.0.0.1"
+    MLFLOW_ALLOWED_HOSTS="localhost:$MLFLOW_PORT,127.0.0.1:$MLFLOW_PORT"
 fi
 
-# Clean up old process and stale files
+api_ready() {
+    curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
+        --header "Content-Type: application/json" \
+        --data '{"max_results":1}' \
+        "http://127.0.0.1:$MLFLOW_PORT/api/2.0/mlflow/experiments/search" \
+        > /dev/null
+}
+
+# Track process identity as well as PID so a reused PID is never signalled.
+declare -A PROCESS_STARTS
+track_process_tree() {
+    local pid="$1" child started
+    if [[ -v PROCESS_STARTS[$pid] ]]; then
+        return
+    fi
+    if ! started=$(ps -p "$pid" -o lstart=); then
+        return
+    fi
+    PROCESS_STARTS[$pid]="$started"
+    while read -r child; do
+        track_process_tree "$child"
+    done < <(ps -u "$(id -u)" -o pid=,ppid= | awk -v parent="$pid" '$2 == parent {print $1}')
+}
+
+same_process() {
+    local pid="$1" started state
+    started=$(ps -p "$pid" -o lstart=)
+    state=$(ps -p "$pid" -o stat=)
+    [[ -n "$started" && "$started" == "${PROCESS_STARTS[$pid]}" && "$state" != Z* ]]
+}
+
 cleanup_old_process() {
-    # Kill any stale MLflow processes by name, regardless of PID file
-    # This handles cases where the PID file is missing after VM restart
-    if pgrep -f "mlflow (ui|server)" > /dev/null 2>&1; then
-        echo "Found stale MLflow processes, terminating..."
-        pgrep -f "mlflow (ui|server)" | while read PID; do
-            echo "Killing MLflow process (PID: $PID)"
-            kill -9 "$PID" || true
-        done
-        sleep 1
-    fi
-    
-    # Also try using the PID file if it exists
-    if [ -f "$MLFLOW_PID_FILE" ]; then
-        OLD_PID=$(cat "$MLFLOW_PID_FILE")
-        if kill -0 "$OLD_PID" 2>/dev/null; then
-            echo "Stopping old MLflow process (PID: $OLD_PID)"
-            kill -9 "$OLD_PID" || true
+    local pid command cwd attempt remaining
+    while read -r pid command; do
+        if [[ "$command" =~ (^|/|[[:space:]])mlflow[[:space:]]+(ui|server)[[:space:]] ||
+              "$command" == *"mlflow.server.fastapi_app:app"* ]]; then
+            if [[ ! "$command" =~ [[:space:]]--port(=|[[:space:]]+)$MLFLOW_PORT([[:space:]]|$) ]]; then
+                continue
+            fi
+            cwd=$(readlink "/proc/$pid/cwd") || continue
+            if [ "$cwd" = "$WORKSPACE_DIR" ]; then
+                track_process_tree "$pid"
+            fi
         fi
-        rm -f "$MLFLOW_PID_FILE"
+    done < <(ps -u "$(id -u)" -o pid=,args=)
+
+    for pid in "${!PROCESS_STARTS[@]}"; do
+        if same_process "$pid"; then
+            echo "Stopping unhealthy workspace MLflow process (PID: $pid)"
+            if ! kill -TERM "$pid"; then
+                echo "Could not signal MLflow PID $pid; checking whether it exited." >&2
+            fi
+        fi
+    done
+    for ((attempt=0; attempt<15; attempt++)); do
+        remaining=0
+        for pid in "${!PROCESS_STARTS[@]}"; do
+            if same_process "$pid"; then
+                remaining=1
+            fi
+        done
+        if [ "$remaining" -eq 0 ]; then
+            return
+        fi
+        sleep 1
+    done
+    for pid in "${!PROCESS_STARTS[@]}"; do
+        if same_process "$pid"; then
+            echo "MLflow PID $pid did not stop after 15 seconds; force-killing." >&2
+            kill -KILL "$pid"
+        fi
+    done
+}
+
+port_is_listening() {
+    local listeners
+    if ! listeners=$(ss -H -ltn "sport = :$MLFLOW_PORT"); then
+        echo "Cannot inspect port $MLFLOW_PORT; aborting startup." >&2
+        exit 1
     fi
-    
-    rm -f "$MLFLOW_LOG"
+    [ -n "$listeners" ]
+}
+
+ensure_port_available() {
+    local attempt
+    for ((attempt=0; attempt<5; attempt++)); do
+        if ! port_is_listening; then
+            return
+        fi
+        sleep 1
+    done
+    echo "Port $MLFLOW_PORT is still occupied. Refusing to kill an unrelated service." >&2
+    ss -ltnp "sport = :$MLFLOW_PORT" >&2
+    return 1
+}
+
+reuse_existing_mlflow() {
+    if api_ready; then
+        echo "MLflow is already ready on port $MLFLOW_PORT; leaving it running."
+        return 0
+    fi
+    return 1
 }
 
 # Start MLflow
@@ -52,10 +136,10 @@ start_mlflow() {
     echo "Starting MLflow on port $MLFLOW_PORT..."
     nohup mlflow server \
         --host "$MLFLOW_HOST" \
-        --port $MLFLOW_PORT \
+        --port "$MLFLOW_PORT" \
         --backend-store-uri "$BACKEND_URI" \
         --allowed-hosts "$MLFLOW_ALLOWED_HOSTS" \
-        >"$MLFLOW_LOG" 2>&1 &
+        >"$MLFLOW_LOG" 2>&1 < /dev/null 9>&- &
     NEW_PID=$!
     echo "$NEW_PID" > "$MLFLOW_PID_FILE"
     echo "MLflow process started (PID: $NEW_PID)"
@@ -67,7 +151,12 @@ wait_for_mlflow() {
     local attempt=0
     
     while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$MLFLOW_PORT > /dev/null 2>&1; then
+        if ! kill -0 "$NEW_PID" 2>/dev/null; then
+            echo "MLflow exited during startup. Logs:" >&2
+            tail -30 "$MLFLOW_LOG" >&2
+            return 1
+        fi
+        if api_ready; then
             echo "✓ MLflow is ready on port $MLFLOW_PORT"
             return 0
         fi
@@ -82,7 +171,11 @@ wait_for_mlflow() {
 }
 
 # Main flow
+if reuse_existing_mlflow; then
+    exit 0
+fi
 cleanup_old_process
+ensure_port_available
 start_mlflow
 wait_for_mlflow
 
